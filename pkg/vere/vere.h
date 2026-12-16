@@ -1241,9 +1241,9 @@
 
     /**  Storage.
     **/
-      /* u3_unix_save(): save file undir .../.urb/put or bail.
+      /* u3_unix_save(): save file under .../.urb/put. c3n if it can't be.
       */
-        void
+        c3_o
         u3_unix_save(c3_c* pax_c, u3_atom pad);
 
       /* u3_unix_cane(): true iff (unix) path is canonical.

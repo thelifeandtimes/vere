@@ -309,7 +309,7 @@ _unix_string_to_path(u3_unix* unx_u, c3_c* pax_c)
 
 /* _unix_mkdirp(): recursive mkdir of dirname of pax_c.
 */
-static void
+static c3_o
 _unix_mkdirp(c3_c* pax_c)
 {
   c3_c* fas_c = strchr(pax_c + 1, '/');
@@ -318,14 +318,18 @@ _unix_mkdirp(c3_c* pax_c)
     *fas_c = 0;
     if ( 0 != mkdir(pax_c, 0777) && EEXIST != errno ) {
       u3l_log("unix: mkdir %s: %s", pax_c, strerror(errno));
-      u3m_bail(c3__fail);
+      return c3n;
     }
     *fas_c++ = '/';
     fas_c = strchr(fas_c, '/');
   }
+  return c3y;
 }
 
-/* u3_unix_save(): save file under .../.urb/put or bail.
+/* u3_unix_save(): save file under .../.urb/put. c3n if it can't be.
+**
+**   any ship may be asked to, with a disk that's full: that's no reason
+**   for it to stop.
 **
 **  XX this is quite bad, and doesn't share much in common with
 **  the rest of unix.c. a refactor would probably share common
@@ -336,7 +340,7 @@ _unix_mkdirp(c3_c* pax_c)
 static u3a_far*
 _unix_far(u3_noun dat);
 
-void
+c3_o
 u3_unix_save(c3_c* pax_c, u3_atom pad)
 {
   c3_i  fid_i;
@@ -346,7 +350,8 @@ u3_unix_save(c3_c* pax_c, u3_atom pad)
 
   if ( !u3_unix_cane(pax_c) ) {
     u3l_log("%s: non-canonical path", pax_c);
-    u3z(pad); u3m_bail(c3__fail);
+    u3z(pad);
+    return c3n;
   }
   if ( '/' == *pax_c) {
     pax_c++;
@@ -357,12 +362,17 @@ u3_unix_save(c3_c* pax_c, u3_atom pad)
   rit_w = snprintf(ful_c, len_w, "%s/.urb/put/%s", u3_Host.dir_c, pax_c);
   u3_assert(len_w == rit_w + 1);
 
-  _unix_mkdirp(ful_c);
+  if ( c3n == _unix_mkdirp(ful_c) ) {
+    c3_free(ful_c);
+    u3z(pad);
+    return c3n;
+  }
   fid_i = c3_open(ful_c, O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if ( fid_i < 0 ) {
     u3l_log("%s: %s", ful_c, strerror(errno));
     c3_free(ful_c);
-    u3z(pad); u3m_bail(c3__fail);
+    u3z(pad);
+    return c3n;
   }
 
   //  a far atom is written from its files, not from memory
@@ -380,11 +390,9 @@ u3_unix_save(c3_c* pax_c, u3_atom pad)
 
       if ( c3n == ret_o ) {
         u3l_log("%s: write failed", ful_c);
-        c3_free(ful_c);
-        u3m_bail(c3__fail);
       }
       c3_free(ful_c);
-      return;
+      return ret_o;
     }
   }
 
@@ -399,9 +407,10 @@ u3_unix_save(c3_c* pax_c, u3_atom pad)
   if ( rit_w != fln_w ) {
     u3l_log("%s: %s", ful_c, strerror(errno));
     c3_free(ful_c);
-    u3m_bail(c3__fail);
+    return c3n;
   }
   c3_free(ful_c);
+  return c3y;
 }
 
 /* _unix_rm_r_cb(): callback to delete individual files/directories
