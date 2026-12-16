@@ -20,7 +20,8 @@ static void _leaf_hash(lss_hash out, c3_y* leaf_y, c3_h leaf_h, c3_d counter_d)
   memcpy(out, block, 32);
 }
 
-static void _parent_hash(lss_hash out, lss_hash left, lss_hash right)
+static void _parent_hash_with(lss_hash out, lss_hash left, lss_hash right,
+                              c3_y flags)
 {
   c3_y cv[32];
   memcpy(cv, IV, 32);
@@ -28,9 +29,13 @@ static void _parent_hash(lss_hash out, lss_hash left, lss_hash right)
   memcpy(block, left, 32);
   memcpy(block + 32, right, 32);
   c3_y block_len = 64;
-  c3_y flags = 1 << 2; // PARENT
   urcrypt_blake3_compress(cv, block, block_len, 0, flags, block);
   memcpy(out, block, 32);
+}
+
+static void _parent_hash(lss_hash out, lss_hash left, lss_hash right)
+{
+  _parent_hash_with(out, left, right, 1 << 2); // PARENT
 }
 
 static void _subtree_root(lss_hash out, c3_y* leaf_y, c3_h leaf_h, c3_d counter_d)
@@ -227,9 +232,12 @@ void lss_complete_inline_proof(lss_hash* proof, c3_y* leaf_y, c3_h leaf_h) {
 }
 
 void lss_root(lss_hash root, lss_hash* proof, c3_h proof_h) {
+  // as +recover-root:verifier:lss: the last pair's hash is flagged as the
+  // root, which makes it the message's blake3 hash, as is authenticated
   memcpy(root, proof[0], sizeof(lss_hash));
   for (c3_h i = 1; i < proof_h; i++) {
-    _parent_hash(root, root, proof[i]);
+    _parent_hash_with(root, root, proof[i],
+                      (1 << 2) | ((i + 1 == proof_h) ? (1 << 3) : 0));
   }
 }
 
