@@ -1777,9 +1777,14 @@ _mesa_put_jumbo_cache(u3_mesa* sam_u, u3_mesa_name* nam_u, u3_mesa_line* lin_u)
       sam_u->jum_d = 0;
     }
 
-    //  what the cache holds in memory: a frame's data stays in its atom
+    //  what the cache holds in memory: a frame's data stays in its atom,
+    //  which is in our loom unless it's far
     //
     sam_u->jum_d += lin_u->len_d;
+
+    if ( !u3r_is_far(lin_u->pac) ) {
+      sam_u->jum_d += lin_u->dat_d;
+    }
   }
 
   jum_map_itr itr_u = vt_insert(&sam_u->jum_u, str_u, lin_u);
