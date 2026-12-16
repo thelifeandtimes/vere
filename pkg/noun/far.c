@@ -20,6 +20,15 @@
 #  ifndef FICLONE
 #    define FICLONE  _IOW(0x94, 9, int)
 #  endif
+#  ifndef FICLONERANGE
+     struct file_clone_range {
+       int64_t  src_fd;
+       uint64_t src_offset;
+       uint64_t src_length;
+       uint64_t dest_offset;
+     };
+#    define FICLONERANGE  _IOW(0x94, 13, struct file_clone_range)
+#  endif
 #endif
 
 #ifndef O_CLOEXEC
@@ -1157,6 +1166,39 @@ _far_clone(const c3_c* old_c, const c3_c* new_c)
 #endif
 }
 
+/* _far_clone_span(): have the open file [new_i] share the bytes of
+**   [spa_u], at [off_d], if the filesystem can: they must be whole
+**   blocks of both files, but for the end of the last.
+*/
+static c3_o
+_far_clone_span(const u3f_span* spa_u, c3_i new_i, c3_d off_d)
+{
+#if defined(U3_OS_linux)
+  struct file_clone_range ran_u = {0};
+  c3_i old_i;
+  c3_o ret_o;
+
+  if (  (c3y == _far_zero(spa_u))
+     || (spa_u->len_d < _far_wind)
+     || (-1 == (old_i = _far_seek(spa_u->rut_y))) )
+  {
+    return c3n;
+  }
+
+  ran_u.src_fd      = old_i;
+  ran_u.src_offset  = spa_u->off_d;
+  ran_u.src_length  = spa_u->len_d;
+  ran_u.dest_offset = off_d;
+
+  ret_o = __( 0 == ioctl(new_i, FICLONERANGE, &ran_u) );
+  close(old_i);
+  return ret_o;
+#else
+  (void)spa_u; (void)new_i; (void)off_d;
+  return c3n;
+#endif
+}
+
 /* _far_work_hash(): [wok_u] holds a whole file, open: name it by its
 **   bytes, less its trailing zeros, which aren't an atom's.
 */
@@ -1884,8 +1926,23 @@ u3f_save(const u3f_span* spa_u,
   if ( -1 != wok_u->fid_i ) {
     ret_o = c3y;
 
+    //  or else each piece can, or is copied
+    //
     if ( c3n == clo_o ) {
-      ret_o = _far_span_scan(spa_u, num_w, _far_save_scan, wok_u);
+      c3_w i_w;
+
+      for ( i_w = 0; (i_w < num_w) && (c3y == ret_o); i_w++ ) {
+        u3m_hold();
+        clo_o = _far_clone_span(&spa_u[i_w], wok_u->fid_i, wok_u->len_d);
+        u3m_hold_done();
+
+        if ( c3y == clo_o ) {
+          wok_u->len_d += spa_u[i_w].len_d;
+        }
+        else {
+          ret_o = _far_span_scan(&spa_u[i_w], 1, _far_save_scan, wok_u);
+        }
+      }
     }
 
     if ( c3y == ret_o ) {

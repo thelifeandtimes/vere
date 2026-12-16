@@ -513,6 +513,33 @@ _test_host(void)
     _check( 0 == memcmp(red_y, byt_y + 1234, 50000) );
   }
 
+  //  pieces, some of which are whole blocks of a file, and some not
+  //
+  {
+    c3_d     cut_d[][2] = {{0, 131072}, {65536, 131072}, {0, 1000},
+                           {4096, 131072}, {131072, 268000}};
+    u3f_span out_u[5];
+    c3_y*    exp_y = c3_malloc(2 * len_d);
+    c3_y*    got_y = c3_malloc(2 * len_d);
+    c3_d     tot_d = 0;
+    c3_w     i_w;
+
+    for ( i_w = 0; i_w < 5; i_w++ ) {
+      _check( 1 == u3f_cut(&spa_u, 1, cut_d[i_w][0], cut_d[i_w][1],
+                           &out_u[i_w]) );
+      memcpy(exp_y + tot_d, byt_y + cut_d[i_w][0], cut_d[i_w][1]);
+      tot_d += cut_d[i_w][1];
+    }
+
+    _check( c3y == u3f_save(out_u, 5, tot_d, out_c) );
+    fil_u = fopen(out_c, "rb");
+    _check( fil_u && (tot_d == fread(got_y, 1, 2 * len_d, fil_u)) );
+    if ( fil_u ) fclose(fil_u);
+    _check( 0 == memcmp(got_y, exp_y, tot_d) );
+    c3_free(exp_y);
+    c3_free(got_y);
+  }
+
   //  a file that isn't there
   //
   snprintf(pax_c, sizeof(pax_c), "%s/none.bin", hos_c);
