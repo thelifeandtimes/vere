@@ -36,6 +36,8 @@ typedef struct _u3_h2o_serv {
     uv_timer_t*      tim_u;             //  timeout
     void*            gen_u;             //  response generator
     struct _u3_preq* peq_u;             //  scry-backed (rsat_peek only)
+    u3_pull*         pul_u;             //  another ship's file, if it's that
+    c3_t             ran_t;             //    of which a range was asked for
     struct _u3_hcon* hon_u;             //  connection backlink
     struct _u3_hreq* nex_u;             //  next in connection's list
     struct _u3_hreq* pre_u;             //  prev in connection's list
@@ -549,6 +551,14 @@ _http_req_to_duct(u3_hreq* req_u)
 static void
 _http_req_kill(u3_hreq* req_u)
 {
+  //  %eyre has no part in it
+  //
+  if ( req_u->pul_u ) {
+    u3_pull_drop(req_u->pul_u);
+    req_u->pul_u = 0;
+    return;
+  }
+
   u3_httd* htd_u = req_u->hon_u->htp_u->htd_u;
   u3_noun wir    = _http_req_to_duct(req_u);
   u3_noun cad    = u3nc(u3i_string("cancel-request"), u3_nul);
@@ -687,6 +697,10 @@ _http_req_close(u3_hreq* req_u)
     req_u->peq_u->req_u = 0;
   }
 
+  if ( req_u->pul_u ) {
+    u3_pull_drop(req_u->pul_u);
+    req_u->pul_u = 0;
+  }
 
   if ( 0 != req_u->tim_u ) {
     uv_close((uv_handle_t*)req_u->tim_u, _http_close_cb);
@@ -746,7 +760,12 @@ _http_req_timer_cb(uv_timer_t* tim_u)
     } break;
 
     case u3_rsat_peek: {
-      req_u->peq_u->req_u = 0;
+      if ( req_u->pul_u ) {
+        _http_req_kill(req_u);
+      }
+      else {
+        req_u->peq_u->req_u = 0;
+      }
       c3_c* msg_c = "gateway timeout";
       h2o_send_error_generic(req_u->rec_u, 504, msg_c, msg_c, 0);
     } break;
@@ -1106,6 +1125,165 @@ _http_peek_dispatch(u3_hreq* req_u, beam* bem_u, u3_noun gang, u3_noun spur)
   }
 }
 
+/* _http_pull_head(): a file from another ship: what it is.
+*/
+static void
+_http_pull_head(void* ptr_v, c3_h sas_h, const c3_c* typ_c,
+                c3_d beg_d, c3_d len_d, c3_d tot_d)
+{
+  u3_hreq* req_u = ptr_v;
+  c3_c     buf_c[96];
+  u3_noun  hed   = u3_nul;
+
+  u3_assert(u3_rsat_peek == req_u->sat_e);
+
+  //  all of it, but a range was asked for
+  //
+  if ( (200 == sas_h) && req_u->ran_t ) {
+    sas_h = 206;
+  }
+
+  if ( 416 == sas_h ) {
+    snprintf(buf_c, sizeof(buf_c), "bytes */%" PRIu64, tot_d);
+  }
+  else {
+    snprintf(buf_c, sizeof(buf_c), "bytes %" PRIu64 "-%" PRIu64 "/%" PRIu64,
+                                   beg_d, (beg_d + len_d) - 1, tot_d);
+  }
+  if ( 200 != sas_h ) {
+    hed = u3nc(u3nc(u3i_string("content-range"), u3i_string(buf_c)), hed);
+  }
+  if ( 416 != sas_h ) {
+    hed = u3nc(u3nc(u3i_string("content-type"), u3i_string(typ_c)), hed);
+  }
+  snprintf(buf_c, sizeof(buf_c), "%" PRIu64, len_d);
+  hed = u3nc(u3nc(u3i_string("content-length"), u3i_string(buf_c)), hed);
+  hed = u3nc(u3nc(u3i_string("accept-ranges"), u3i_string("bytes")), hed);
+
+  //  another ship wrote this, and the browser has it from us: it may be
+  //  shown, but it mustn't be a page that can act as ours
+  //
+  hed = u3nc(u3nc(u3i_string("content-security-policy"),
+                  u3i_string("sandbox")), hed);
+  hed = u3nc(u3nc(u3i_string("x-content-type-options"),
+                  u3i_string("nosniff")), hed);
+
+  req_u->sat_e = u3_rsat_plan;
+  _http_start_respond(req_u, sas_h, hed, u3_nul, __(0 == len_d));
+
+  //  nothing more to send: only the head was asked for, say
+  //
+  if ( u3_hgen_wait != ((u3_hgen*)req_u->gen_u)->sat_e ) {
+    _http_req_kill(req_u);
+  }
+}
+
+/* _http_pull_data(): a file from another ship: some of its bytes.
+*/
+static void
+_http_pull_data(void* ptr_v, const c3_y* buf_y, c3_d len_d)
+{
+  u3_hreq*  req_u = ptr_v;
+  u3_hgen*  gen_u = req_u->gen_u;
+  u3_hbod** pre_u = &gen_u->bod_u;
+  u3_hbod*  bod_u = c3_malloc(1 + len_d + sizeof(*bod_u));
+
+  bod_u->nex_u = 0;
+  bod_u->len_w = len_d;
+  bod_u->hun_y[len_d] = 0;
+  memcpy(bod_u->hun_y, buf_y, len_d);
+
+  while ( *pre_u ) {
+    pre_u = &(*pre_u)->nex_u;
+  }
+  *pre_u = bod_u;
+
+  if ( c3y == gen_u->red ) {
+    _http_hgen_send(gen_u);
+  }
+}
+
+/* _http_pull_done(): a file from another ship: no more of it.
+*/
+static void
+_http_pull_done(void* ptr_v, const c3_c* err_c)
+{
+  u3_hreq* req_u = ptr_v;
+
+  req_u->pul_u = 0;
+
+  if ( err_c ) {
+    u3l_log("http: another ship's file: %s", err_c);
+  }
+
+  if ( u3_rsat_peek == req_u->sat_e ) {
+    req_u->sat_e = u3_rsat_ripe;
+    uv_timer_stop(req_u->tim_u);
+    h2o_send_error_generic(req_u->rec_u, 504, "gateway timeout", err_c, 0);
+  }
+  else {
+    u3_hgen* gen_u = req_u->gen_u;
+
+    gen_u->sat_e = err_c ? u3_hgen_fail : u3_hgen_done;
+
+    if ( c3y == gen_u->red ) {
+      _http_hgen_send(gen_u);
+    }
+  }
+}
+
+static const u3_pull_calls _http_pull_calls = {
+  _http_pull_head, _http_pull_data, _http_pull_done
+};
+
+/* _http_pull_dispatch(): answer with a file that another ship has
+**   published. it's read by us, for whoever's logged in, and arvo has no
+**   part in it. RETAINS [bem_u].
+*/
+static void
+_http_pull_dispatch(u3_hreq* req_u, beam* bem_u)
+{
+  h2o_req_t*  rec_u = req_u->rec_u;
+  const c3_c* msg_c = 0;
+  c3_w        sas_w = 0;
+
+  if ( c3n == _http_req_is_auth(&req_u->hon_u->htp_u->htd_u->fig_u, rec_u) ) {
+    sas_w = 403; msg_c = "unauthorized";
+  }
+  else if (  !h2o_memis(rec_u->method.base, rec_u->method.len, "GET", 3)
+          && !h2o_memis(rec_u->method.base, rec_u->method.len, "HEAD", 4) )
+  {
+    sas_w = 405; msg_c = "method not allowed";
+  }
+  else {
+    byte_range rng_u;
+    c3_d       beg_d = 0, end_d = c3_d_max;
+
+    //  a range that makes no sense is as good as none
+    //
+    if (  (c3y == _get_range(rec_u->headers, &rng_u))
+       && ((SIZE_MAX != rng_u.beg_z) || (SIZE_MAX != rng_u.end_z)) )
+    {
+      req_u->ran_t = 1;
+      beg_d = ( SIZE_MAX == rng_u.beg_z ) ? c3_d_max : rng_u.beg_z;
+      end_d = ( SIZE_MAX == rng_u.end_z ) ? c3_d_max : rng_u.end_z;
+    }
+
+    req_u->pul_u = u3_pull_open(bem_u->who, bem_u->des, bem_u->cas,
+                                bem_u->pur, beg_d, end_d,
+                                &_http_pull_calls, req_u);
+    if ( req_u->pul_u ) {
+      req_u->sat_e = u3_rsat_peek;
+      return;
+    }
+    sas_w = 400; msg_c = "bad request";
+  }
+
+  req_u->sat_e = u3_rsat_ripe;
+  uv_timer_stop(req_u->tim_u);
+  h2o_send_error_generic(rec_u, sas_w, msg_c, msg_c, 0);
+}
+
 /* _http_req_dispatch(): dispatch http request. RETAINS `req`
 */
 static void
@@ -1154,6 +1332,21 @@ _http_req_dispatch(u3_hreq* req_u, u3_noun req)
         h2o_send_error_generic(req_u->rec_u, 400, msg_c, msg_c, 0);
         _free_beam(&bem);
         return;
+      }
+
+      //  another ship's, by number or date
+      //
+      if ( c3n == las_o ) {
+        u3_noun our   = u3dc("scot", 'p',
+                             u3i_chubs(2, htd_u->car_u.pir_u->who_d));
+        c3_o    our_o = u3r_sing(our, bem.who);
+
+        u3z(our);
+        if ( c3n == our_o ) {
+          _http_pull_dispatch(req_u, &bem);
+          _free_beam(&bem);
+          return;
+        }
       }
 
       req_u->peq_u    = c3_malloc(sizeof(*req_u->peq_u));
@@ -1404,6 +1597,19 @@ _http_hgen_body(u3_hgen* gen_u, u3_noun oct)
   }
 }
 
+/* _http_hgen_wait(): a response is in progress: see that it doesn't
+**   stay so.
+**
+**   what comes from another ship is waited for elsewhere (see pull.c):
+**   it's only the client that may be slow. it's a film, say, on pause.
+*/
+static void
+_http_hgen_wait(u3_hreq* req_u)
+{
+  uv_timer_start(req_u->tim_u, _http_req_timer_cb,
+                 ( req_u->pul_u ) ? 3600 * 1000 : 45 * 1000, 0);
+}
+
 /* _http_hgen_send(): send (some/more of a) response.
 */
 static void
@@ -1440,7 +1646,7 @@ _http_hgen_send(u3_hgen* gen_u)
     h2o_send(rec_u, vec_u, len_w, H2O_SEND_STATE_IN_PROGRESS);
 
     if ( u3_hgen_wait == gen_u->sat_e ) {
-      uv_timer_start(req_u->tim_u, _http_req_timer_cb, 45 * 1000, 0);
+      _http_hgen_wait(req_u);
     }
     c3_free(vec_u);
     return;
@@ -1449,7 +1655,7 @@ _http_hgen_send(u3_hgen* gen_u)
   switch ( gen_u->sat_e ) {
     case u3_hgen_wait: {
       h2o_send(rec_u, vec_u, len_w, H2O_SEND_STATE_IN_PROGRESS);
-      uv_timer_start(req_u->tim_u, _http_req_timer_cb, 45 * 1000, 0);
+      _http_hgen_wait(req_u);
     } break;
 
     case u3_hgen_done: {
@@ -1502,6 +1708,9 @@ _http_hgen_proceed(h2o_generator_t* neg_u, h2o_req_t* rec_u)
   if ( gen_u->bod_u || gen_u->len_u || (u3_hgen_wait != gen_u->sat_e) ) {
     _http_hgen_send(gen_u);
   }
+  else if ( req_u->pul_u ) {
+    u3_pull_want(req_u->pul_u);
+  }
 }
 
 /* _http_start_respond(): write a [%http-response %start ...] to h2o_req_t->res
@@ -1543,6 +1752,7 @@ _http_start_respond(u3_hreq* req_u,
   u3_hhed* deh_u = hed_u;
 
   c3_i has_len_i = 0;
+  c3_z len_z     = SIZE_MAX;
 
   while ( 0 != hed_u ) {
     if ( 0x200 <= rec_u->version ) {
@@ -1555,6 +1765,7 @@ _http_start_respond(u3_hreq* req_u,
     }
     if ( 0 == strncmp(hed_u->nam_c, "content-length", 14) ) {
       has_len_i = 1;
+      len_z     = h2o_strtosize(hed_u->val_c, hed_u->val_w);
     }
     else {
       h2o_add_header_by_str(&rec_u->pool, &rec_u->res.headers,
@@ -1585,7 +1796,16 @@ _http_start_respond(u3_hreq* req_u,
   //  if we don't explicitly set this field, h2o will send with
   //  transfer-encoding: chunked
   //
-  if ( 1 == has_len_i ) {
+  //  what's here is the whole of it, unless there's more to come: then
+  //  it's as long as we're told
+  //
+  if ( 1 != has_len_i ) {
+    //  chunked
+  }
+  else if ( (c3n == complete) && (SIZE_MAX != len_z) ) {
+    rec_u->res.content_length = len_z;
+  }
+  else {
     rec_u->res.content_length = gen_u->bod_u ? gen_u->bod_u->len_w
                               : gen_u->len_u ? gen_u->len_u->lef_d
                               : 0;

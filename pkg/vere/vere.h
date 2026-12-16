@@ -1159,6 +1159,85 @@
         u3_auto*
         u3_mesa_io_init(u3_pier* pir_u);
 
+      /* u3_mesa_read: another ship's path being read, by the runtime for
+      **   itself. encrypted to us (%chum), and verified. arvo has no part
+      **   in it, so neither does the event log.
+      */
+        typedef struct _u3_mesa_read u3_mesa_read;
+
+      /* u3_mesa_read_cb: what's there, as [mark noun], which is ours; or
+      **   u3_none and the reason. the read is done with.
+      */
+        typedef void (*u3_mesa_read_cb)(void*       ptr_v,
+                                        u3_weak     pag,
+                                        const c3_c* err_c);
+
+      /* u3_mesa_read_open(): read a path, given from the care on, of the
+      **   ship [her_d]. what's there has to be short: a few MiB. 0 if it
+      **   can't be asked for.
+      */
+        u3_mesa_read*
+        u3_mesa_read_open(c3_d            her_d[2],
+                          const c3_c*     pax_c,
+                          void*           ptr_v,
+                          u3_mesa_read_cb fun_f);
+
+      /* u3_mesa_read_drop(): no longer wait for it.
+      */
+        void
+        u3_mesa_read_drop(u3_mesa_read* red_u);
+
+    /**  files in other ships' namespaces
+    **/
+      /* u3_pull: a file that another ship has published, on its way here:
+      **   a range of it, or all of it, a short piece at a time. the piece
+      **   is what eyre there makes of the path: see %range in +scry:eyre.
+      */
+        typedef struct _u3_pull u3_pull;
+
+      /* u3_pull_calls: what's told of it.
+      **
+      **   hed_f: the first piece has come. [sas_h] is 200, for all of it;
+      **          206, for [len_d] bytes from [beg_d]; or 416, if there's
+      **          no such range, and nothing more to come. it's [tot_d]
+      **          long, and of type [typ_c].
+      **   dat_f: the next bytes, for each time they're wanted: see
+      **          u3_pull_want().
+      **   end_f: that was all ([err_c] is 0), or all there will be. the
+      **          pull is done with.
+      */
+        typedef struct _u3_pull_calls {
+          void (*hed_f)(void* ptr_v, c3_h sas_h, const c3_c* typ_c,
+                        c3_d beg_d, c3_d len_d, c3_d tot_d);
+          void (*dat_f)(void* ptr_v, const c3_y* buf_y, c3_d len_d);
+          void (*end_f)(void* ptr_v, const c3_c* err_c);
+        } u3_pull_calls;
+
+      /* u3_pull_open(): start pulling what /[who]/[des]/[cas]/[pur] is.
+      **   the knots and the path are as in a url, after /_~_: the case is
+      **   a number or a date, and [pur] starts with the vane and care.
+      **
+      **   of bytes [beg_d] to [end_d], inclusive: c3_d_max for either is
+      **   "to the end", and "the last [end_d]", as in an http range.
+      **
+      **   RETAINS its nouns. 0 if there can be no such thing.
+      */
+        u3_pull*
+        u3_pull_open(u3_noun who, u3_noun des, u3_noun cas, u3_noun pur,
+                     c3_d beg_d, c3_d end_d,
+                     const u3_pull_calls* cal_u, void* ptr_v);
+
+      /* u3_pull_want(): ready for more.
+      */
+        void
+        u3_pull_want(u3_pull* pul_u);
+
+      /* u3_pull_drop(): no longer wanted: nothing more is told of it.
+      */
+        void
+        u3_pull_drop(u3_pull* pul_u);
+
+
 
     /**  Storage.
     **/

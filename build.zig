@@ -771,6 +771,7 @@ fn buildBinary(
             lmdb.artifact("lmdb"),
             natpmp.artifact("natpmp"),
             zlib.artifact("z"),
+            urcrypt.artifact("urcrypt"),
         };
         const tests = [_]struct {
             name: []const u8,

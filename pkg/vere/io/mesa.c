@@ -22,6 +22,7 @@
 #include <types.h>
 #include <stdlib.h>
 #include "lss.h"
+#include "urcrypt.h"
 #include "arena.h"
 
 static c3_o dop_o = c3n;
@@ -204,6 +205,15 @@ static uint64_t u3_hash_shap(u3_shap ship)
 
 typedef struct _u3_pend_req u3_pend_req;
 
+//  the driver, for those outside it, and the reads they make of other
+//  ships (see u3_mesa_read_open())
+//
+struct _u3_mesa;
+struct _u3_mesa_scry;
+static struct _u3_mesa* _mesa_own_u;
+static void
+_mesa_scry_done(struct _u3_mesa_scry* scy_u, u3_weak pag, const c3_c* err_c);
+
 #define NAME req_map
 #define KEY_TY u3_str
 #define HASH_FN u3_hash_str
@@ -334,6 +344,8 @@ typedef struct _u3_mesa {
   arena              are_u;       //  per packet arena
   arena              par_u;       //  permanent arena
   uv_timer_t         tim_u;       //  pit clear timer
+  struct _u3_mesa_scry* scy_u;    //  paths the runtime itself is reading
+  struct _u3_mesa_chum* hum_u;    //  and the keys it seals them with
 } u3_mesa;
 
 typedef struct _u3_peer {
@@ -377,6 +389,7 @@ typedef struct _u3_pend_req {
   //  stats TODO: use
   c3_d                   beg_d; // date when request began
   c3_o                   ver_o; // authenticator verified, buffers allocated
+  c3_t                   mem_t; // always into memory, for the runtime
   arena                  are_u; // request state, allocated on first page
   arena                  bod_u; // message-sized buffers, allocated once verified
 } u3_pend_req;
@@ -1688,6 +1701,12 @@ static void
 _mesa_io_exit(u3_auto* car_u)
 {
   u3_mesa* sam_u = (u3_mesa*)car_u;
+
+  _mesa_own_u = 0;
+  while ( sam_u->scy_u ) {
+    _mesa_scry_done(sam_u->scy_u, u3_none, "shutting down");
+  }
+
   uv_timer_stop(&sam_u->tim_u);
   sam_u->tim_u.data = sam_u;
   uv_udp_recv_stop(&u3_Host.wax_u);
@@ -2558,7 +2577,9 @@ _mesa_req_pact_alloc(u3_pend_req* req_u)
   //
   {
     static c3_d num_d;
-    c3_t fil_t = (c3y == u3f_live()) && _(u3a_far_fits(req_u->tob_d));
+    c3_t fil_t = !req_u->mem_t
+              && (c3y == u3f_live())
+              && _(u3a_far_fits(req_u->tob_d));
     c3_d siz_d = (sizeof(u3_pact_stat) * (req_u->tof_d + 2))
                + (req_u->tof_d >> 3)
                + 8192;
@@ -2604,6 +2625,657 @@ _mesa_req_pact_alloc(u3_pend_req* req_u)
 
   req_u->ver_o = c3y;
   return c3y;
+}
+
+/*  reads of other ships' namespaces, for the runtime itself.
+**
+**  arvo reads another ship with a %chum or a %keen, and what it reads
+**  is an event, kept in the log for good. a read for the runtime's own
+**  use (see u3_mesa_read_open()) needn't be. it is a %chum: the path is
+**  sealed, and the page opened, with the key the two ships share, as in
+**  +crypt in ames. arvo is asked for that key, and for how to reach the
+**  ship, once; and isn't told of the read, or of what comes of it.
+*/
+#define MESA_READ_MOST  (4ULL << 20)  //  bytes of a message taken so
+#define MESA_READ_TICK  250           //  ms between looks at a read
+#define MESA_READ_QUIT  20000         //  ms without a word: give up
+
+/* u3_mesa_chum: what we seal with, for a ship.
+*/
+typedef struct _u3_mesa_chum {
+  struct _u3_mesa*      sam_u;
+  u3_ship               her_u;
+  enum {
+    u3_chum_none = 0,                 //  not asked for
+    u3_chum_wait = 1,                 //  asked for
+    u3_chum_have = 2
+  } sat_e;
+  c3_y                  key_y[32];    //  the key the two of us share
+  c3_h                  lyf_h;        //  our life
+  c3_h                  hyf_h;        //  hers
+  c3_h                  rif_h;        //  her rift
+  struct _u3_mesa_chum* nex_u;
+} u3_mesa_chum;
+
+/* u3_mesa_read: someone waiting for a page.
+*/
+struct _u3_mesa_read {
+  struct _u3_mesa_scry* scy_u;
+  u3_mesa_read_cb       fun_f;
+  void*                 ptr_v;
+  struct _u3_mesa_read* nex_u;
+};
+
+/* u3_mesa_scry: a path being read, for all who wait for it.
+*/
+typedef struct _u3_mesa_scry {
+  struct _u3_mesa*      sam_u;
+  u3_ship               her_u;
+  c3_c*                 pax_c;        //  the path
+  c3_o                  sel_o;        //  sealed, and asked for
+  c3_y                  key_y[32];    //  the key it's sealed with
+  c3_y*                 cyf_y;        //  the path, sealed
+  c3_h                  cyf_h;
+  c3_c*                 ful_c;        //  the path that names the page
+  u3_mesa_name          nam_u;        //  and the packet's name for it
+  uv_timer_t            tim_u;
+  c3_d                  her_d;        //  ms, when there was last a word
+  c3_d                  sen_d;        //  ms, when it was last asked for
+  c3_d                  gap_d;        //  ms to wait until it's asked again
+  c3_d                  hav_d;        //  fragments, when last looked at
+  struct _u3_mesa_read* red_u;
+  struct _u3_mesa_scry* nex_u;
+} u3_mesa_scry;
+
+//  what blake3 starts from, without a key
+//
+static c3_y _mesa_b3_iv_y[32] = {
+  0x67, 0xe6, 0x09, 0x6a, 0x85, 0xae, 0x67, 0xbb,
+  0x72, 0xf3, 0x6e, 0x3c, 0x3a, 0xf5, 0x4f, 0xa5,
+  0x7f, 0x52, 0x0e, 0x51, 0x8c, 0x68, 0x05, 0x9b,
+  0xab, 0xd9, 0x83, 0x1f, 0x19, 0xcd, 0xe0, 0x5b
+};
+
+/* _mesa_kdf(): blake3's key derivation.
+*/
+static void
+_mesa_kdf(const c3_c* ctx_c, c3_y* sed_y, c3_z sed_z, c3_z out_z, c3_y* out_y)
+{
+  c3_y der_y[32];
+
+  urcrypt_blake3_hash(strlen(ctx_c), (c3_y*)ctx_c, _mesa_b3_iv_y, 1 << 5, 32,
+                      der_y);
+  urcrypt_blake3_hash(sed_z, sed_y, der_y, 1 << 6, out_z, out_y);
+}
+
+/* _mesa_crypt(): encrypt or decrypt, in place.
+*/
+static void
+_mesa_crypt(c3_y key_y[32], c3_y* vec_y, c3_z vec_z, c3_y* msg_y, c3_z msg_z)
+{
+  c3_y non_y[24], kex_y[32], nox_y[8];
+
+  _mesa_kdf("mesa-crypt-iv", vec_y, vec_z, 24, non_y);
+  urcrypt_chacha_xchacha(8, key_y, non_y, kex_y, nox_y);
+  urcrypt_chacha_crypt(8, kex_y, nox_y, 0, msg_z, msg_y);
+}
+
+/* _mesa_seal_path(): seal a path. produces as many bytes as it has, and
+**   seventeen.
+*/
+static void
+_mesa_seal_path(c3_y key_y[32], c3_c* pax_c, c3_y* out_y)
+{
+  c3_z len_z = strlen(pax_c);
+  c3_y kes_y[64];
+
+  _mesa_kdf("mesa-aead", key_y, 32, 64, kes_y);
+  urcrypt_blake3_hash(len_z, (c3_y*)pax_c, kes_y + 32, 1 << 4, 16, out_y);
+  memcpy(out_y + 16, pax_c, len_z);
+  _mesa_crypt(kes_y, out_y, 16, out_y + 16, len_z);
+  out_y[16 + len_z] = 1;
+}
+
+/* _mesa_scry_free(): free a path's state, once its timer is closed.
+*/
+static void
+_mesa_scry_free(uv_handle_t* had_u)
+{
+  u3_mesa_scry* scy_u = had_u->data;
+
+  c3_free(scy_u->pax_c);
+  c3_free(scy_u->cyf_y);
+  c3_free(scy_u->ful_c);
+  c3_free(scy_u->nam_u.str_u.str_c);
+  c3_free(scy_u);
+}
+
+/* _mesa_scry_stop(): stop reading a path: its request goes, if any.
+*/
+static void
+_mesa_scry_stop(u3_mesa_scry* scy_u)
+{
+  u3_mesa*       sam_u = scy_u->sam_u;
+  u3_mesa_scry** pre_u;
+
+  for ( pre_u = &sam_u->scy_u; *pre_u; pre_u = &(*pre_u)->nex_u ) {
+    if ( *pre_u == scy_u ) {
+      *pre_u = scy_u->nex_u;
+      break;
+    }
+  }
+
+  if ( c3y == scy_u->sel_o ) {
+    _mesa_del_request(sam_u, &scy_u->nam_u);
+  }
+  uv_timer_stop(&scy_u->tim_u);
+  scy_u->tim_u.data = scy_u;
+  uv_close((uv_handle_t*)&scy_u->tim_u, _mesa_scry_free);
+}
+
+/* _mesa_scry_done(): give a page, or the reason there's none, to all who
+**   wait for it. transfers [pag].
+*/
+static void
+_mesa_scry_done(u3_mesa_scry* scy_u, u3_weak pag, const c3_c* err_c)
+{
+  u3_mesa_read* red_u = scy_u->red_u;
+
+  scy_u->red_u = 0;
+  _mesa_scry_stop(scy_u);
+
+  //  one may give up another: take them as they come
+  //
+  for ( u3_mesa_read* der_u = red_u; der_u; der_u = der_u->nex_u ) {
+    der_u->scy_u = 0;
+  }
+  while ( red_u ) {
+    u3_mesa_read* nex_u = red_u->nex_u;
+
+    if ( red_u->fun_f ) {
+      red_u->fun_f(red_u->ptr_v, ( u3_none == pag ) ? u3_none : u3k(pag),
+                   err_c);
+    }
+    c3_free(red_u);
+    red_u = nex_u;
+  }
+  u3z(pag);
+}
+
+/* _mesa_get_scry(): the read that a request is for, if it's one of ours.
+*/
+static u3_mesa_scry*
+_mesa_get_scry(u3_mesa* sam_u, u3_mesa_name* nam_u)
+{
+  u3_mesa_scry* scy_u;
+
+  for ( scy_u = sam_u->scy_u; scy_u; scy_u = scy_u->nex_u ) {
+    if (  (c3y == scy_u->sel_o)
+       && (scy_u->nam_u.pat_s == nam_u->pat_s)
+       && (0 == memcmp(scy_u->nam_u.pat_c, nam_u->pat_c, nam_u->pat_s))
+       && (c3y == u3_ships_equal(scy_u->nam_u.her_u, nam_u->her_u)) )
+    {
+      return scy_u;
+    }
+  }
+  return 0;
+}
+
+/* _mesa_scry_veri(): is the message with this root from who we asked?
+*/
+static c3_o
+_mesa_scry_veri(u3_mesa_scry* scy_u, u3_auth_data* aut_u, lss_hash rut_u)
+{
+  c3_z  len_z = strlen(scy_u->ful_c);
+  c3_y* buf_y = c3_malloc(len_z + 32);
+  c3_y  mac_y[16];
+  c3_y  dif_y = 0;
+
+  memcpy(buf_y, scy_u->ful_c, len_z);
+  memcpy(buf_y + len_z, rut_u, 32);
+  urcrypt_blake3_hash(len_z + 32, buf_y, scy_u->key_y, 1 << 4, 16, mac_y);
+  c3_free(buf_y);
+
+  for ( c3_w i_w = 0; i_w < 16; i_w++ ) {
+    dif_y |= mac_y[i_w] ^ aut_u->mac_y[i_w];
+  }
+  return __((AUTH_HMAC == aut_u->typ_e) && (0 == dif_y));
+}
+
+/* _mesa_scry_page(): open a whole message, verified; and done. spoils
+**   [dat_y].
+*/
+static void
+_mesa_scry_page(u3_mesa_scry* scy_u, c3_y* dat_y, c3_d len_d)
+{
+  u3_weak pag = u3_none;
+
+  if ( len_d && (1 == dat_y[len_d - 1]) ) {
+    _mesa_crypt(scy_u->key_y, scy_u->cyf_y, scy_u->cyf_h, dat_y, len_d - 1);
+    pag = u3s_cue_xeno(len_d - 1, dat_y);
+  }
+
+  if ( (u3_none != pag) && (c3n == u3du(pag)) ) {
+    u3z(pag);
+    pag = u3_none;
+  }
+  _mesa_scry_done(scy_u, pag, ( u3_none == pag ) ? "strange page" : 0);
+}
+
+/* _mesa_scry_hear(): a message that's all in one packet.
+*/
+static void
+_mesa_scry_hear(u3_mesa_scry* scy_u, u3_mesa_data* dat_u)
+{
+  c3_y     dat_y[1024];
+  lss_hash rut_u;
+
+  if ( (dat_u->len_h > sizeof(dat_y)) || (dat_u->len_h != dat_u->tob_d) ) {
+    return;
+  }
+  memcpy(dat_y, dat_u->fra_y, dat_u->len_h);
+  urcrypt_blake3_hash(dat_u->len_h, dat_y, _mesa_b3_iv_y, 0, 32, rut_u);
+
+  //  not hers: wait on, and ask again
+  //
+  if ( c3n == _mesa_scry_veri(scy_u, &dat_u->aut_u, rut_u) ) {
+    u3l_log("mesa: read: packet auth failed verification");
+    return;
+  }
+  _mesa_scry_page(scy_u, dat_y, dat_u->len_h);
+}
+
+/* _mesa_now_ms(): milliseconds, on the loop's clock.
+*/
+static c3_d
+_mesa_now_ms(void)
+{
+  return uv_now(u3L);
+}
+
+/* _mesa_scry_send(): ask for the page.
+*/
+static void
+_mesa_scry_send(u3_mesa_scry* scy_u)
+{
+  u3_mesa*     sam_u = scy_u->sam_u;
+  u3_peer*     per_u = _mesa_get_peer(sam_u, scy_u->her_u);
+  u3_mesa_pact pac_u;
+  c3_y         buf_y[PACT_SIZE];
+  c3_h         len_h;
+
+  scy_u->sen_d = _mesa_now_ms();
+  scy_u->gap_d = scy_u->gap_d ? c3_min(2 * scy_u->gap_d, 4000) : 500;
+
+  if ( !per_u || (c3n == per_u->ful_o) ) {
+    return;
+  }
+
+  memset(&pac_u, 0, sizeof(pac_u));
+  pac_u.hed_u.nex_y = HOP_NONE;
+  pac_u.hed_u.pro_y = MESA_VER;
+  pac_u.hed_u.typ_y = PACT_PEEK;
+  pac_u.pek_u.nam_u = scy_u->nam_u;
+
+  _mesa_put_request(sam_u, &scy_u->nam_u, (u3_pend_req*)CTAG_WAIT);
+
+  len_h = mesa_etch_pact_to_buf(buf_y, PACT_SIZE, &pac_u);
+  _mesa_send_modal(per_u, uv_buf_init((c3_c*)buf_y, len_h), NULL);
+}
+
+static u3_mesa_chum*
+_mesa_chum_find(u3_mesa* sam_u, u3_ship her_u);
+
+static void
+_mesa_scry_seal(u3_mesa_scry* scy_u, u3_mesa_chum* hum_u);
+
+/* _mesa_scry_timer_cb(): look at how a read is doing.
+*/
+static void
+_mesa_scry_timer_cb(uv_timer_t* tim_u)
+{
+  u3_mesa_scry* scy_u = tim_u->data;
+  u3_mesa*      sam_u = scy_u->sam_u;
+  u3_pend_req*  req_u = ( c3y == scy_u->sel_o )
+                      ? _mesa_get_request(sam_u, &scy_u->nam_u)
+                      : 0;
+  c3_d          now_d = _mesa_now_ms();
+
+  //  the first look, or still without a key
+  //
+  if ( c3n == scy_u->sel_o ) {
+    u3_mesa_chum* hum_u = _mesa_chum_find(sam_u, scy_u->her_u);
+
+    if ( u3_chum_have == hum_u->sat_e ) {
+      _mesa_scry_seal(scy_u, hum_u);
+      return;
+    }
+  }
+
+  //  its fragments are coming, and what's lost is asked for again as for
+  //  any other message: see that there are more than there were
+  //
+  if ( req_u > (u3_pend_req*)CTAG_BLOCK ) {
+    c3_d hav_d = req_u->hav_d + req_u->nex_d;
+
+    if ( hav_d != scy_u->hav_d ) {
+      scy_u->hav_d = hav_d;
+      scy_u->her_d = now_d;
+    }
+  }
+
+  if ( (now_d - scy_u->her_d) > MESA_READ_QUIT ) {
+    //  perhaps she has new keys: ask for them next time
+    //
+    for ( u3_mesa_chum* hum_u = sam_u->hum_u; hum_u; hum_u = hum_u->nex_u ) {
+      if ( c3y == u3_ships_equal(hum_u->her_u, scy_u->her_u) ) {
+        hum_u->sat_e = ( u3_chum_have == hum_u->sat_e )
+                     ? u3_chum_none : hum_u->sat_e;
+      }
+    }
+    _mesa_scry_done(scy_u, u3_none, "no answer");
+    return;
+  }
+
+  if (  (c3y == scy_u->sel_o)
+     && (req_u <= (u3_pend_req*)CTAG_BLOCK)
+     && ((now_d - scy_u->sen_d) >= scy_u->gap_d) )
+  {
+    _mesa_scry_send(scy_u);
+  }
+}
+
+/* _mesa_scry_seal(): seal a path with a ship's key, name it, and ask.
+*/
+static void
+_mesa_scry_seal(u3_mesa_scry* scy_u, u3_mesa_chum* hum_u)
+{
+  u3_mesa* sam_u = scy_u->sam_u;
+  u3_noun  our, cyf;
+  c3_c    *our_c, *cyf_c, *her_c, *pat_c;
+  c3_h     len_h, pat_h;
+
+  memcpy(scy_u->key_y, hum_u->key_y, 32);
+
+  scy_u->cyf_h = strlen(scy_u->pax_c) + 17;
+  scy_u->cyf_y = c3_malloc(scy_u->cyf_h);
+  _mesa_seal_path(scy_u->key_y, scy_u->pax_c, scy_u->cyf_y);
+
+  cyf   = u3dc("scot", c3__uv, u3i_bytes(scy_u->cyf_h, scy_u->cyf_y));
+  our   = u3dc("scot", 'p', u3i_chubs(2, sam_u->pir_u->who_d));
+  cyf_c = u3r_string(cyf);
+  our_c = u3r_string(our);
+  her_c = u3_ship_to_string(scy_u->her_u);
+  u3z(cyf); u3z(our);
+
+  len_h = strlen(cyf_c) + strlen(our_c) + strlen(her_c) + 128;
+  scy_u->ful_c = c3_malloc(len_h);
+  len_h = sprintf(scy_u->ful_c, "/%s//1/", her_c);
+  pat_h = sprintf(scy_u->ful_c + len_h, "chum/%" PRIu32 "/%s/%" PRIu32 "/%s",
+                  hum_u->hyf_h, our_c, hum_u->lyf_h, cyf_c);
+  pat_c = scy_u->ful_c + len_h;
+  c3_free(cyf_c); c3_free(our_c); c3_free(her_c);
+
+  {
+    u3_mesa_name* nam_u = &scy_u->nam_u;
+    u3_etcher     ech_u;
+    c3_y          buf_y[PACT_SIZE];
+
+    memset(nam_u, 0, sizeof(*nam_u));
+    u3_ship_copy(nam_u->her_u, scy_u->her_u);
+    nam_u->rif_h = hum_u->rif_h;
+    nam_u->boq_y = 13;
+    nam_u->nit_o = c3y;
+    nam_u->aut_o = c3n;
+    nam_u->fra_d = 0;
+    nam_u->pat_s = pat_h;
+    nam_u->pat_c = pat_c;
+
+    if ( MESA_NAME_MAX < mesa_size_name(nam_u) ) {
+      _mesa_scry_done(scy_u, u3_none, "path too long");
+      return;
+    }
+
+    etcher_init(&ech_u, buf_y, sizeof(buf_y));
+    _mesa_etch_name(&ech_u, nam_u);
+
+    nam_u->str_u.len_h = ech_u.len_h;
+    nam_u->str_u.str_c = c3_malloc(ech_u.len_h);
+    memcpy(nam_u->str_u.str_c, buf_y, ech_u.len_h);
+    nam_u->pat_c = nam_u->str_u.str_c + (ech_u.len_h - pat_h);
+  }
+
+  scy_u->sel_o = c3y;
+  _mesa_scry_send(scy_u);
+}
+
+/* _mesa_chum_give(): give a ship's key to the reads that wait for it, or
+**   the reason there's none.
+*/
+static void
+_mesa_chum_give(u3_mesa_chum* hum_u, const c3_c* err_c)
+{
+  u3_mesa*      sam_u = hum_u->sam_u;
+  u3_mesa_scry* scy_u;
+
+  hum_u->sat_e = err_c ? u3_chum_none : u3_chum_have;
+
+  //  from the start each time, as any of them may change the list
+  //
+  do {
+    for ( scy_u = sam_u->scy_u; scy_u; scy_u = scy_u->nex_u ) {
+      if (  (c3n == scy_u->sel_o)
+         && (c3y == u3_ships_equal(scy_u->her_u, hum_u->her_u)) )
+      {
+        break;
+      }
+    }
+    if ( scy_u ) {
+      if ( err_c ) {
+        _mesa_scry_done(scy_u, u3_none, err_c);
+      }
+      else {
+        _mesa_scry_seal(scy_u, hum_u);
+      }
+    }
+  } while ( scy_u );
+}
+
+/* _mesa_chum_lanes_cb(): how to reach her: and all that's needed is had.
+*/
+static void
+_mesa_chum_lanes_cb(void* ptr_v, u3_noun nun)
+{
+  u3_mesa_chum* hum_u = ptr_v;
+  u3_peer*      per_u = _mesa_get_peer(hum_u->sam_u, hum_u->her_u);
+
+  if ( !per_u ) {
+    per_u = new(&hum_u->sam_u->par_u, u3_peer, 1);
+    _init_peer(hum_u->sam_u, per_u);
+    u3_ship_copy(per_u->her_u, hum_u->her_u);
+    _mesa_put_peer(hum_u->sam_u, hum_u->her_u, per_u);
+  }
+
+  //  a ship we've lately heard from directly: better than arvo knows
+  //
+  if (  (c3y == per_u->ful_o)
+     && (c3n == _mesa_is_lane_zero(per_u->dan_u)) )
+  {
+    u3z(nun);
+  }
+  else {
+    _forward_lanes_cb(per_u, nun);
+  }
+  _mesa_chum_give(hum_u, ( c3y == per_u->ful_o ) ? 0 : "no route");
+}
+
+/* _mesa_chum_life_cb(): our own life.
+*/
+static void
+_mesa_chum_life_cb(void* ptr_v, u3_noun nun)
+{
+  u3_mesa_chum* hum_u = ptr_v;
+  u3_weak       lyf   = u3r_at(7, nun);
+
+  if ( (u3_none == lyf) || (c3n == u3r_safe_half(lyf, &hum_u->lyf_h)) ) {
+    _mesa_chum_give(hum_u, "no life");
+  }
+  else {
+    u3_noun pax = u3nq(u3i_string("chums"),
+                       u3dc("scot", 'p', u3_ship_to_noun(hum_u->her_u)),
+                       u3i_string("lanes"),
+                       u3_nul);
+
+    u3_pier_peek_last(hum_u->sam_u->pir_u, u3nc(u3_nul, u3_nul), c3__ax,
+                      u3_nul, pax, hum_u, _mesa_chum_lanes_cb);
+  }
+  u3z(nun);
+}
+
+/* _mesa_chum_key_cb(): the key we share, her life, and her rift.
+*/
+static void
+_mesa_chum_key_cb(void* ptr_v, u3_noun nun)
+{
+  u3_mesa_chum* hum_u = ptr_v;
+  u3_weak       sat   = u3r_at(7, nun);
+  u3_noun       tag, azi, key, lif, rif;
+
+  if (  (u3_none == sat)
+     || (c3n == u3r_trel(sat, &tag, &azi, 0))
+     || (c3n == u3r_sing_c("known", tag))
+     || (c3n == u3r_qual(azi, &key, &lif, &rif, 0))
+     || (c3n == u3ud(key))
+     || (c3n == u3r_safe_half(lif, &hum_u->hyf_h))
+     || (c3n == u3r_safe_half(rif, &hum_u->rif_h)) )
+  {
+    _mesa_chum_give(hum_u, "ship not known to us over mesa");
+  }
+  else {
+    u3_noun pax = u3nc(u3dc("scot", 'p',
+                            u3i_chubs(2, hum_u->sam_u->pir_u->who_d)),
+                       u3_nul);
+
+    u3r_bytes(0, 32, hum_u->key_y, key);
+    u3_pier_peek_last(hum_u->sam_u->pir_u, u3nc(u3_nul, u3_nul), c3__j,
+                      c3__life, pax, hum_u, _mesa_chum_life_cb);
+  }
+  u3z(nun);
+}
+
+/* _mesa_chum_find(): what we seal with for a ship, asked for if it
+**   isn't had: those who wait are given it when it comes.
+*/
+static u3_mesa_chum*
+_mesa_chum_find(u3_mesa* sam_u, u3_ship her_u)
+{
+  u3_mesa_chum* hum_u;
+
+  for ( hum_u = sam_u->hum_u; hum_u; hum_u = hum_u->nex_u ) {
+    if ( c3y == u3_ships_equal(hum_u->her_u, her_u) ) {
+      break;
+    }
+  }
+  if ( !hum_u ) {
+    hum_u = c3_calloc(sizeof(*hum_u));
+    hum_u->sam_u = sam_u;
+    hum_u->sat_e = u3_chum_none;
+    u3_ship_copy(hum_u->her_u, her_u);
+    hum_u->nex_u = sam_u->hum_u;
+    sam_u->hum_u = hum_u;
+  }
+  if ( u3_chum_none == hum_u->sat_e ) {
+    u3_noun pax = u3nt(u3i_string("chums"),
+                       u3dc("scot", 'p', u3_ship_to_noun(her_u)),
+                       u3_nul);
+
+    hum_u->sat_e = u3_chum_wait;
+    u3_pier_peek_last(sam_u->pir_u, u3nc(u3_nul, u3_nul), c3__ax,
+                      u3_nul, pax, hum_u, _mesa_chum_key_cb);
+  }
+  return hum_u;
+}
+
+/* u3_mesa_read_open(): read a path of another ship.
+*/
+u3_mesa_read*
+u3_mesa_read_open(c3_d            her_d[2],
+                  const c3_c*     pax_c,
+                  void*           ptr_v,
+                  u3_mesa_read_cb fun_f)
+{
+  u3_mesa*      sam_u = _mesa_own_u;
+  u3_mesa_scry* scy_u;
+  u3_mesa_read* red_u;
+
+  if ( !sam_u || (MESA_NAME_MAX < strlen(pax_c)) ) {
+    return 0;
+  }
+
+  red_u = c3_calloc(sizeof(*red_u));
+  red_u->fun_f = fun_f;
+  red_u->ptr_v = ptr_v;
+
+  //  already being read, for someone else
+  //
+  for ( scy_u = sam_u->scy_u; scy_u; scy_u = scy_u->nex_u ) {
+    if (  (c3y == u3_ships_equal(scy_u->her_u, her_d))
+       && (0 == strcmp(scy_u->pax_c, pax_c)) )
+    {
+      red_u->scy_u = scy_u;
+      red_u->nex_u = scy_u->red_u;
+      scy_u->red_u = red_u;
+      return red_u;
+    }
+  }
+
+  scy_u = c3_calloc(sizeof(*scy_u));
+  scy_u->sam_u = sam_u;
+  u3_ship_copy(scy_u->her_u, her_d);
+  scy_u->pax_c = strdup(pax_c);
+  scy_u->sel_o = c3n;
+  scy_u->her_d = _mesa_now_ms();
+  scy_u->red_u = red_u;
+  red_u->scy_u = scy_u;
+  scy_u->nex_u = sam_u->scy_u;
+  sam_u->scy_u = scy_u;
+
+  uv_timer_init(u3L, &scy_u->tim_u);
+  scy_u->tim_u.data = scy_u;
+
+  //  sealed and asked for from the loop, not from here: so that the
+  //  caller always has what we produce before it's called back
+  //
+  uv_timer_start(&scy_u->tim_u, _mesa_scry_timer_cb, 0, MESA_READ_TICK);
+  return red_u;
+}
+
+/* u3_mesa_read_drop(): no longer wait for a page.
+*/
+void
+u3_mesa_read_drop(u3_mesa_read* red_u)
+{
+  u3_mesa_scry*  scy_u = red_u->scy_u;
+  u3_mesa_read** pre_u;
+
+  //  its page is being given out: freed there
+  //
+  if ( !scy_u ) {
+    red_u->fun_f = 0;
+    return;
+  }
+
+  for ( pre_u = &scy_u->red_u; *pre_u; pre_u = &(*pre_u)->nex_u ) {
+    if ( *pre_u == red_u ) {
+      *pre_u = red_u->nex_u;
+      break;
+    }
+  }
+  c3_free(red_u);
+
+  if ( !scy_u->red_u ) {
+    _mesa_scry_stop(scy_u);
+  }
 }
 
 static void
@@ -2700,6 +3372,7 @@ _mesa_req_pact_init(u3_mesa* sam_u, u3_mesa_pict* pic_u, sockaddr_in lan_u, u3_p
   req_u->fid_i = -1;
   req_u->pax_c = 0;
   req_u->ver_o = c3n;
+  req_u->mem_t = 0;
   req_u->pic_u = new(&req_u->are_u, u3_mesa_pict, 1);
   req_u->pic_u->sam_u = sam_u;
   req_u->pic_u->pac_u.hed_u.typ_y = PACT_PEEK;
@@ -2745,6 +3418,32 @@ _mesa_req_pact_init(u3_mesa* sam_u, u3_mesa_pict* pic_u, sockaddr_in lan_u, u3_p
 
   _mesa_put_request(sam_u, &req_u->pic_u->pac_u.pek_u.nam_u, req_u);
   _update_resend_timer(req_u);
+
+  //  a page the runtime itself asked for: we have the key to verify it
+  //
+  {
+    u3_mesa_scry* scy_u = _mesa_get_scry(sam_u, nam_u);
+
+    if ( scy_u ) {
+      req_u->mem_t = 1;
+
+      if ( MESA_READ_MOST < dat_u->tob_d ) {
+        _mesa_scry_done(scy_u, u3_none, "page too long");
+      }
+      else if ( c3n == _mesa_scry_veri(scy_u, &dat_u->aut_u, root) ) {
+        u3l_log("mesa: read: packet auth failed verification");
+        _mesa_del_request(sam_u, nam_u);
+      }
+      else if ( c3n == _mesa_req_pact_alloc(req_u) ) {
+        _mesa_scry_done(scy_u, u3_none, "no memory");
+      }
+      else {
+        scy_u->her_d = _mesa_now_ms();
+        _mesa_request_next_fragments(sam_u, req_u, lan_u);
+      }
+      return;
+    }
+  }
 
   // scry to verify auth
   u3_noun typ, aut;
@@ -2908,6 +3607,13 @@ _mesa_hear_page(u3_mesa_pict* pic_u, sockaddr_in lan_u)
     // directly into Arvo rather than spinning up a request
     c3_d lev_d = mesa_num_leaves(pac_u->pag_u.dat_u.tob_d);
     if ( lev_d < 2 ) {
+      u3_mesa_scry* scy_u = _mesa_get_scry(sam_u, nam_u);
+
+      if ( scy_u ) {
+        _mesa_scry_hear(scy_u, &pac_u->pag_u.dat_u);
+        return;
+      }
+
       u3_noun cad;
       {
         u3_noun lan = u3_mesa_encode_lane(lan_u);
@@ -2970,6 +3676,13 @@ _mesa_hear_page(u3_mesa_pict* pic_u, sockaddr_in lan_u)
   // c3_o done_with_jumbo_frame = __(0 == req_u->hav_d % boq_y);
   c3_o done_with_jumbo_frame = __(req_u->hav_d == req_u->tof_d); // TODO: fix for non-message-sized jumbo frames
   if ( c3y == done_with_jumbo_frame ) {
+    u3_mesa_scry* scy_u = _mesa_get_scry(sam_u, nam_u);
+
+    if ( scy_u ) {
+      _mesa_scry_page(scy_u, req_u->dat_y, req_u->tob_d);
+      return;
+    }
+
     u3_noun cad;
 
     {
@@ -3368,6 +4081,9 @@ u3_mesa_io_init(u3_pier* pir_u)
   u3_mesa* sam_u  = new(&par_u, u3_mesa, 1);
   sam_u->par_u    = par_u;
   sam_u->pir_u    = pir_u;
+  sam_u->scy_u    = 0;
+  sam_u->hum_u    = 0;
+  _mesa_own_u     = sam_u;
 
   arena are_u;
   are_u.dat = (char*)are_y;
