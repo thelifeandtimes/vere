@@ -47,6 +47,8 @@
     u3_hbod*           bur_u;           //  entry of send queue
     h2o_iovec_t*       vec_u;           //  send-buffer array
     u3_cres*           res_u;           //  nascent response
+    u3_pull*           pul_u;           //  another ship's file, if it's that
+    c3_t               ran_t;           //    of which a range was asked for
     struct _u3_creq*   nex_u;           //  next in list
     struct _u3_creq*   pre_u;           //  previous in list
     struct _u3_cttp*   ctp_u;           //  cttp backpointer
@@ -566,6 +568,10 @@ _cttp_creq_free(u3_creq* ceq_u)
 {
   _cttp_creq_unlink(ceq_u);
 
+  if ( ceq_u->pul_u ) {
+    u3_pull_drop(ceq_u->pul_u);
+  }
+
   _cttp_heds_free(ceq_u->hed_u);
   // Note: ceq_u->bod_u is covered here
   _cttp_bods_free(ceq_u->rub_u);
@@ -1067,6 +1073,188 @@ _cttp_init_tls(void)
   return tls_u;
 }
 
+/*  a request whose url is a path, /_~_/[ship]/[desk]/[case]/..., has no
+**  host to go to: it's for what that ship has published there, which is
+**  read as it is for a browser that asks our web server the same (see
+**  http.c, and pull.c). what comes of it is one response, like any other,
+**  and one atom, however long.
+*/
+
+/* _cttp_pull_head(): what it is.
+*/
+static void
+_cttp_pull_head(void* ptr_v, c3_h sas_h, const c3_c* typ_c,
+                c3_d beg_d, c3_d len_d, c3_d tot_d)
+{
+  u3_creq* ceq_u = ptr_v;
+  c3_c     buf_c[96];
+  u3_noun  hed   = u3_nul;
+
+  if ( (200 == sas_h) && ceq_u->ran_t ) {
+    sas_h = 206;
+  }
+  if ( 416 == sas_h ) {
+    snprintf(buf_c, sizeof(buf_c), "bytes */%" PRIu64, tot_d);
+  }
+  else {
+    snprintf(buf_c, sizeof(buf_c), "bytes %" PRIu64 "-%" PRIu64 "/%" PRIu64,
+                                   beg_d, (beg_d + len_d) - 1, tot_d);
+  }
+  if ( 200 != sas_h ) {
+    hed = u3nc(u3nc(u3i_string("content-range"), u3i_string(buf_c)), hed);
+  }
+  snprintf(buf_c, sizeof(buf_c), "%" PRIu64, len_d);
+  hed = u3nc(u3nc(u3i_string("content-length"), u3i_string(buf_c)), hed);
+
+  if ( 416 != sas_h ) {
+    hed = u3nc(u3nc(u3i_string("content-type"), u3i_string(typ_c)), hed);
+  }
+
+  _cttp_cres_new(ceq_u, sas_h);
+  ceq_u->res_u->hed = hed;
+
+  //  only the head was asked for
+  //
+  if ( 0 == strcmp(ceq_u->met_c, "HEAD") ) {
+    _cttp_creq_respond(ceq_u);
+    return;
+  }
+  u3_pull_want(ceq_u->pul_u);
+}
+
+/* _cttp_pull_data(): some of its bytes.
+*/
+static void
+_cttp_pull_data(void* ptr_v, const c3_y* buf_y, c3_d len_d)
+{
+  u3_creq* ceq_u = ptr_v;
+
+  if ( c3n == _cttp_cres_fire_body(ceq_u->res_u,
+                                   _cttp_bod_new(len_d, (c3_c*)buf_y)) )
+  {
+    _cttp_creq_fail(ceq_u, "response body could not be stored");
+    return;
+  }
+  u3_pull_want(ceq_u->pul_u);
+}
+
+/* _cttp_pull_done(): no more of it.
+*/
+static void
+_cttp_pull_done(void* ptr_v, const c3_c* err_c)
+{
+  u3_creq* ceq_u = ptr_v;
+
+  ceq_u->pul_u = 0;
+
+  if ( err_c ) {
+    _cttp_creq_fail(ceq_u, err_c);
+  }
+  else {
+    _cttp_creq_respond(ceq_u);
+  }
+}
+
+static const u3_pull_calls _cttp_pull_calls = {
+  _cttp_pull_head, _cttp_pull_data, _cttp_pull_done
+};
+
+/* _cttp_pull_range(): the range that a request's headers ask for.
+*/
+static void
+_cttp_pull_range(u3_creq* ceq_u, c3_d* beg_d, c3_d* end_d)
+{
+  u3_hhed* hed_u;
+
+  *beg_d = 0;
+  *end_d = c3_d_max;
+
+  for ( hed_u = ceq_u->hed_u; hed_u; hed_u = hed_u->nex_u ) {
+    c3_d fro_d, las_d;
+    c3_c end_c;
+
+    if ( 0 != strcasecmp(hed_u->nam_c, "range") ) {
+      continue;
+    }
+    if (  (2 == sscanf(hed_u->val_c, "bytes=%" SCNu64 "-%" SCNu64 "%c",
+                       &fro_d, &las_d, &end_c))
+       && (fro_d <= las_d) )
+    {
+      *beg_d = fro_d;
+      *end_d = las_d;
+      ceq_u->ran_t = 1;
+    }
+    else if (  (2 == sscanf(hed_u->val_c, "bytes=%" SCNu64 "%c%c",
+                            &fro_d, &end_c, &end_c))
+            && ('-' == end_c) )
+    {
+      *beg_d = fro_d;
+      ceq_u->ran_t = 1;
+    }
+    else if (  ('-' == hed_u->val_c[c3_min(6, hed_u->val_w)])
+            && (1 == sscanf(hed_u->val_c, "bytes=-%" SCNu64 "%c",
+                            &las_d, &end_c)) )
+    {
+      *beg_d = c3_d_max;
+      *end_d = las_d;
+      ceq_u->ran_t = 1;
+    }
+    return;
+  }
+}
+
+/* _cttp_pull_new(): begin a request for another ship's file, if that's
+**   what it is: no if it isn't. RETAINS [hes].
+*/
+static c3_o
+_cttp_pull_new(u3_cttp* ctp_u, c3_w num_l, u3_noun hes)
+{
+  u3_noun  met, url, hed, bod, pax, who, des, cas, pur;
+  c3_c     pre_c[6] = {0};
+  u3_creq* ceq_u;
+  c3_d     beg_d, end_d;
+
+  if (  (c3n == u3r_qual(hes, &met, &url, &hed, &bod))
+     || (c3n == u3ud(met))
+     || (c3n == u3ud(url)) )
+  {
+    return c3n;
+  }
+
+  u3r_bytes(0, 5, (c3_y*)pre_c, url);
+  if ( 0 != strcmp("/_~_/", pre_c) ) {
+    return c3n;
+  }
+
+  ceq_u = c3_calloc(sizeof(*ceq_u));
+  ceq_u->num_l = num_l;
+  ceq_u->sat_e = u3_csat_ripe;
+  ceq_u->met_c = u3r_string(met);
+  ceq_u->url_c = u3r_string(url);
+  ceq_u->hed_u = _cttp_heds_from_noun(u3k(hed));
+  _cttp_creq_link(ctp_u, ceq_u);
+
+  _cttp_pull_range(ceq_u, &beg_d, &end_d);
+
+  pax = u3dc("rush", u3k(url), u3v_wish("stap"));
+  if (  (  (0 == strcmp("GET", ceq_u->met_c))
+        || (0 == strcmp("HEAD", ceq_u->met_c)) )
+     && (c3y == u3r_mean(pax, {14, &who}, {30, &des}, {62, &cas}, {63, &pur}))
+     && (c3y == u3ud(who))
+     && (c3y == u3ud(des))
+     && (c3y == u3ud(cas)) )
+  {
+    ceq_u->pul_u = u3_pull_open(who, des, cas, pur, beg_d, end_d,
+                                &_cttp_pull_calls, ceq_u);
+  }
+  u3z(pax);
+
+  if ( !ceq_u->pul_u ) {
+    _cttp_creq_fail(ceq_u, "no such thing to ask another ship for");
+  }
+  return c3y;
+}
+
 /* _cttp_ef_http_client(): send an %http-client (outgoing request) to cttp.
 */
 static c3_o
@@ -1084,6 +1272,9 @@ _cttp_ef_http_client(u3_cttp* ctp_u, u3_noun tag, u3_noun dat)
     {
       u3l_log("cttp: strange request");
       ret_o = c3n;
+    }
+    else if ( c3y == _cttp_pull_new(ctp_u, num_l, req) ) {
+      ret_o = c3y;
     }
     else if ( (ceq_u = _cttp_creq_new(ctp_u, num_l, u3k(req))) ) {
       _cttp_creq_start(ceq_u);
