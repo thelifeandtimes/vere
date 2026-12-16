@@ -734,6 +734,13 @@ _cs_jam_slab_pour(ur_sink_t* sik_u, c3_d wan_d)
   c3_d      lim_d = c3_min(c3_d_max >> 3,
                            (c3_d)c3_w_max << u3a_word_bytes_shift);
 
+  //  if what's needed isn't enough for a file, then the spare room
+  //  doesn't make it one
+  //
+  if ( _(u3a_far_fits(nex_d)) && !_(u3a_far_fits(ned_d)) ) {
+    nex_d = u3f_Min_d - u3a_word_bytes;
+  }
+
   if ( nex_d < ned_d ) {
     nex_d = ned_d;
   }
@@ -813,14 +820,14 @@ _cs_jam_mint_pour(ur_sink_t* sik_u, c3_d wan_d)
   _cs_jam_mint* min_u = sik_u->ptr;
   u3i_slab*     sab_u = &min_u->sab_u;
   c3_d          fil_d = (c3_d)(sik_u->cursor - sik_u->start);
-  c3_d          siz_d = (c3_d)(sik_u->end - sik_u->start);
+  c3_d          ned_d = fil_d + c3_max(wan_d, (c3_d)ur_sink_min);
 
-  //  a file, if growing the slab would make it one; then it grows no
+  //  a file, if what's needed would make the slab one; then it grows no
   //  more, and what's in it goes to the file whenever it fills
   //
   if (  !min_u->por_u
      && !sab_u->_._far_u.wok_u
-     && _(u3a_far_fits(siz_d + (siz_d >> 1) + ur_sink_min)) )
+     && _(u3a_far_fits(ned_d)) )
   {
     if ( !(min_u->por_u = u3f_pour_open()) ) {
       u3m_bail(c3__meme);
